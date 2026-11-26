@@ -1,6 +1,8 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
+require_relative "../vendor/agent_inbox"
+
 require "json"
 require "open3"
 require "io/console"
@@ -22,7 +24,7 @@ module HerdrGhInbox
     def request(path, method: "GET", headers: [])
       args = [@command, "api", "--include", "--method", method, path]
       headers.each { |header| args.concat(["--header", header]) }
-      output, error, status = Open3.capture3(*args)
+      output, error, status = AgentInbox::Process::CommandRunner.capture(*args)
       match = output.match(/\AHTTP\/\S+\s+(\d+)[^\r\n]*\r?\n/)
       unless match
         message = error.strip.empty? ? output.strip : error.strip
@@ -64,7 +66,7 @@ module HerdrGhInbox
       args << number if number
       args << "--releases" if subject["type"] == "Release"
       args.concat(["--repo", repo])
-      _out, err, status = Open3.capture3(*args)
+      _out, err, status = AgentInbox::Process::CommandRunner.capture(*args)
       raise ApiError, err.strip.empty? ? "gh browse failed" : err.strip unless status.success?
     rescue Errno::ENOENT
       raise ApiError, "gh command not found: #{@command}"
@@ -156,7 +158,7 @@ module HerdrGhInbox
     end
 
     def call(*args)
-      output, error, status = Open3.capture3(@command, *args)
+      output, error, status = AgentInbox::Process::CommandRunner.capture(@command, *args)
       raise ApiError, error.strip.empty? ? "herdr-app #{args.first} failed" : error.strip unless status.success?
 
       output
@@ -296,8 +298,7 @@ module HerdrGhInbox
       return if @state == state
 
       @state = state
-      @output.write("\e]7501;state=#{state}\e\\") if @osc
-      @output.flush
+      (@osc_reporter ||= AgentInbox::Hc::OscStatusReporter.new(output: @output)).report(state) if @osc
     end
 
     def state_for_items
@@ -326,60 +327,27 @@ module HerdrGhInbox
     AGE_WIDTH = 5
 
     def clean(text)
-      text.to_s.gsub(/\e\[[0-9;]*[[:alpha:]]/, "").gsub(/[\x00-\x08\x0b-\x1f\x7f]/, " ").gsub(/\s+/, " ").strip
+      AgentInbox::Display::Text.clean(text)
     end
 
     def wide?(cp)
-      (0x1100..0x115f).cover?(cp) || (0x2329..0x232a).cover?(cp) ||
-        (0x2e80..0xa4cf).cover?(cp) || (0xac00..0xd7a3).cover?(cp) ||
-        (0xf900..0xfaff).cover?(cp) || (0xfe10..0xfe6f).cover?(cp) ||
-        (0xff01..0xff60).cover?(cp) || (0xffe0..0xffe6).cover?(cp) ||
-        (0x1f300..0x1faff).cover?(cp) || (0x20000..0x3fffd).cover?(cp)
+      AgentInbox::Display::Text.cell_width([cp].pack("U")) == 2
     end
 
     def cell_width(char)
-      cp = char.ord
-      return 0 if (0x300..0x36f).cover?(cp) || (0xfe00..0xfe0f).cover?(cp) || cp == 0x200d
-      wide?(cp) ? 2 : 1
+      AgentInbox::Display::Text.cell_width(char)
     end
 
     def width(text)
-      text.each_char.sum { |char| cell_width(char) }
+      AgentInbox::Display::Text.width(text)
     end
 
     def clip(text, width)
-      return "" if width <= 0
-      result = +""
-      used = 0
-      clean(text).each_char do |char|
-        size = cell_width(char)
-        break if used + size > width
-        result << char
-        used += size
-      end
-      result + (" " * (width - used))
+      AgentInbox::Display::Text.clip(text, width)
     end
 
     def wrap(text, width)
-      return [] if width <= 0
-
-      text.to_s.split("\n", -1).flat_map do |paragraph|
-        current = +""
-        used = 0
-        result = []
-        clean(paragraph).each_char do |char|
-          size = cell_width(char)
-          if used + size > width
-            result << current
-            current = +""
-            used = 0
-          end
-          current << char
-          used += size
-        end
-        result << current
-        result
-      end
+      AgentInbox::Display::Text.wrap(text, width)
     end
 
     def age(updated_at, now: Time.now)
@@ -411,6 +379,9 @@ module HerdrGhInbox
       @inbox = inbox
       @input = input
       @output = output
+      @session = AgentInbox::Terminal::Session.new(input: @input, output: @output)
+      @screen = AgentInbox::Terminal::Screen.new(output: @output)
+      @input_loop = AgentInbox::Terminal::InputLoop.new(input: @input)
       @selected = 0
       @resume_index = 0
       @message = ""
@@ -427,9 +398,7 @@ module HerdrGhInbox
       @inbox.fetch
       start_detail
       next_fetch = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @inbox.interval
-      @input.raw do
-        @output.write("\e[?1049h\e[?25l")
-        begin
+      @session.run do
           redraw = true
           last_size = nil
           last_remaining = nil
@@ -438,7 +407,7 @@ module HerdrGhInbox
             redraw = true if finish_detail
             break if @quit_after_mark && @mark_thread.nil?
             @next_fetch = next_fetch
-            size = @output.winsize
+            size = @screen.size
             remaining = (next_fetch - Process.clock_gettime(Process::CLOCK_MONOTONIC)).ceil
             if redraw || size != last_size || remaining != last_remaining
               draw
@@ -448,9 +417,13 @@ module HerdrGhInbox
             end
             now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
             timeout = @mark_thread || @detail_thread ? 0.05 : 1
-            ready = IO.select([@input], nil, nil, [[next_fetch - now, 0].max, timeout].min)
+            ready = @input_loop.wait(readers: [@input], deadline: next_fetch, now: now, max_wait: timeout,
+                                     job: lambda { |_ready, _time|
+                                       redraw = true if finish_mark
+                                       redraw = true if finish_detail
+                                     })
             if ready
-              key = @input.getc
+              key = @input_loop.read_key
               break if key.nil? && @mark_thread.nil?
               if key == "q"
                 if @mark_thread
@@ -469,10 +442,6 @@ module HerdrGhInbox
               redraw = true
             end
           end
-        ensure
-          @output.write("\e[?25h\e[?1049l")
-          @output.flush
-        end
       end
     end
 
@@ -613,7 +582,7 @@ module HerdrGhInbox
     end
 
     def draw
-      rows, cols = @output.winsize
+      rows, cols = @screen.size
       rows = [rows, 5].max
       cols = [cols, 20].max
       left_width = cols >= 100 ? cols * 2 / 3 : cols
@@ -654,8 +623,7 @@ module HerdrGhInbox
       footer = "#{updated} · next in #{remaining}s"
       footer = "#{@message} | #{footer}" unless @message.empty?
       frame = [Display.clip(title, cols), Display.clip(heading, cols), *screen, Display.clip(footer, cols)]
-      @output.write("\e[H\e[2J" + frame.first(rows).join("\r\n"))
-      @output.flush
+      @screen.frame(frame, rows: rows)
     end
 
     def item_row(item, index, width, now)
