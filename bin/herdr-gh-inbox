@@ -622,7 +622,9 @@ module HerdrGhInbox
       remaining = [(@next_fetch - Process.clock_gettime(Process::CLOCK_MONOTONIC)).ceil, 0].max
       footer = "#{updated} · next in #{remaining}s"
       footer = "#{@message} | #{footer}" unless @message.empty?
-      frame = [Display.clip(title, cols), Display.clip(heading, cols), *screen, Display.clip(footer, cols)]
+      frame = [Display.clip(title, cols), Display.clip(heading, cols)]
+      frame.concat(screen)
+      frame << Display.clip(footer, cols)
       @screen.frame(frame, rows: rows)
     end
 
